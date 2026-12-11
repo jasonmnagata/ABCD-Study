@@ -1,0 +1,1277 @@
+
+# Author: Jennifer Wong
+# Start Date: 7/2/2026
+# End Date: 
+# Version: R 2025.05.1+513 (2025.05.1+513)
+# Datasets used: Demographics bl-y7 LOCF long labelled.dta, mh_p_cbcl bl-y7 long.dta, Blood_pressure_Y2_Y7_long.csv, BMI_bl_Y7_long.csv, WC_bl_Y7_long.csv, and school_EARS.csv, derived from ears_appusage_logs.csv, ears_appusage2_logs.csv, tbl_dict_app_exclusions.csv, tbl_dict_app_system.csv, ph_y_mctq school start time y2-y7 long.csv
+#Output: Table I and Table II for School EARS Analysis
+# Task: Run analysis between school phone and school social media with sleep 
+
+```{r}
+# Load libraries
+library(dplyr)
+library(tidyr)
+library(timeDate)
+library(hms)
+library(lubridate)
+library(ggplot2)
+library(haven)
+library(clipr)
+library(MASS)
+library(table1)
+library(car)
+library(estimatr)
+library(purrr)
+library(broom)
+library(arrow)
+```
+
+```{r}
+# Read in data
+final_EARS <- read_parquet("/Users/jhwon/Downloads/UCSF/ABCD 7.0/Novel Technologies/EARS/final_EARS_df.parquet")
+school_EARS_df <- readr::read_csv("/Users/jhwon/Downloads/UCSF/ABCD 7.0/Novel Technologies/EARS/School EARS.csv",na="")
+demographics_df <- haven::read_dta("/Users/jhwon/Downloads/UCSF/ABCD 7.0/Demographics/Demographics bl-y7 LOCF long labelled.dta")
+cbcl_mentalhealth_df <- haven::read_dta("/Users/jhwon/Downloads/UCSF/ABCD 7.0/Mental Health/mh_p_cbcl bl-y7 long.dta")
+sleep_disturb_df <- readr::read_csv("/Users/jhwon/Downloads/UCSF/ABCD 7.0/Physical Health/ph_p_sds_Sleep_Disturbance_Scale_bl_y6_long_clean.csv")
+
+school_night_df <- readr::read_csv("/Users/jhwon/Downloads/UCSF/ABCD 7.0/Novel Technologies/EARS/school nighttime use.csv")
+alt_school_night_df <- readr::read_csv("/Users/jhwon/Downloads/UCSF/ABCD 7.0/Novel Technologies/EARS/Social media EARS and sleep/alternative school nighttime use.csv")
+
+mctq_df <- readr::read_csv("/Users/jhwon/Downloads/UCSF/ABCD 7.0/Physical Health/ph_y_mctq_Munich Chronotype_cleaned_long.csv")
+
+other_social <- readr::read_csv("/Users/jhwon/Downloads/UCSF/ABCD 7.0/Novel Technologies/EARS/Social media EARS and Sleep/school_EARS_other_socialmedia.csv")
+```
+
+```{r}
+# Find number participants per study year
+school_EARS_df %>%
+  distinct(participant_id, session_id) %>%
+  count(session_id)
+
+n_distinct(school_EARS_df$participant_id)
+n_distinct(final_EARS$participant_id)
+n_distinct(school_night_df$participant_id)
+
+max(final_EARS$dtt_window_end, na.rm = TRUE)
+
+```
+
+```{r}
+# Convert Stata-labelled variables to factors so category labels are retained in R
+demographics_df <- demographics_df %>% mutate(across(where(is.labelled), as_factor))
+```
+
+```{r}
+# Rename session_id with "ses-00A" format so we can merge datasets
+cbcl_mentalhealth_df <- cbcl_mentalhealth_df %>%
+  mutate(session_id = case_when(
+    session_id == "_bl" ~ "ses-00A",
+    session_id == "_y1" ~ "ses-01A",
+    session_id == "_y2" ~ "ses-02A",
+    session_id == "_y3" ~ "ses-03A",
+    session_id == "_y4" ~ "ses-04A",
+    session_id == "_y5" ~ "ses-05A",
+    session_id == "_y6" ~ "ses-06A",
+    session_id == "_y7" ~ "ses-07A",
+    TRUE ~ session_id
+  ))
+
+```
+
+#Cross-sectional analysis merging
+```{r}
+# Merge datasets together for cross-sectional analysis
+merged_df <- school_EARS_df %>%
+  left_join(demographics_df, by = c("participant_id", "session_id")) %>%
+  left_join(cbcl_mentalhealth_df, by = c("participant_id", "session_id")) %>%
+  left_join(sleep_disturb_df, by = c("participant_id", "session_id")) %>%
+  left_join(school_night_df, by = c("participant_id", "session_id")) %>%
+  left_join(mctq_df, by = c("participant_id", "session_id"))
+
+# R1 merging (merging alternative school night window and social media use outside of school and nighttime hours covariate)
+r1_merged_df <- school_EARS_df %>%
+  left_join(demographics_df, by = c("participant_id", "session_id")) %>%
+  left_join(cbcl_mentalhealth_df, by = c("participant_id", "session_id")) %>%
+  left_join(sleep_disturb_df, by = c("participant_id", "session_id")) %>%
+  left_join(alt_school_night_df, by = c("participant_id", "session_id")) %>%
+  left_join(mctq_df, by = c("participant_id", "session_id")) %>% 
+  left_join(other_social,  by = c("participant_id", "session_id"))
+
+```
+
+```{r}
+# Check maximum possible participant sample size before we remove more data
+length(unique(merged_df$participant_id))
+#[1] 973 participants
+```
+
+```{r}
+# Count of missing values in variables included in primary ordinal regression model
+colSums(is.na(merged_df %>% dplyr::select(
+  avg_school_socialmedia_hr_per_day,
+  ph_p_sds__dims_sum,
+  ph_p_sds_sum,
+  HHincomecat_3cat_LOCF, parenteduc_2cat_LOCF,
+  synd__int_tscore, synd__ext_tscore,
+  site
+)))
+  
+```
+
+```{r}
+# Based on the missings in the prior code chunk, we can try to reduce missing data by imputing mental health (internalizing and externalizing symptoms) and IEP using Last Observation Carried Forward (carry forward last observation)
+merged_df <- merged_df %>%
+  group_by(participant_id) %>%  
+  arrange(session_id, .by_group = TRUE) %>%
+  mutate(
+    synd__int_tscore_LOCF = synd__int_tscore,
+    synd__ext_tscore_LOCF = synd__ext_tscore,
+    dsm__dep_LOCF_tscore = dsm__dep_tscore,
+    dsm__anx_LOCF_tscore = dsm__anx_tscore,
+    synd__anxdep_LOCF_tscore = synd__anxdep_tscore,
+  ) %>%
+  fill(
+    synd__int_tscore_LOCF,
+    synd__ext_tscore_LOCF,
+    dsm__dep_LOCF_tscore,
+    dsm__anx_LOCF_tscore,
+    synd__anxdep_LOCF_tscore,
+    .direction = "down"
+  ) %>%
+  ungroup()
+
+r1_merged_df <- r1_merged_df %>%
+  group_by(participant_id) %>%  
+  arrange(session_id, .by_group = TRUE) %>%
+  mutate(
+    synd__int_tscore_LOCF = synd__int_tscore,
+    synd__ext_tscore_LOCF = synd__ext_tscore,
+    dsm__dep_LOCF_tscore = dsm__dep_tscore,
+    dsm__anx_LOCF_tscore = dsm__anx_tscore,
+    synd__anxdep_LOCF_tscore = synd__anxdep_tscore,
+  ) %>%
+  fill(
+    synd__int_tscore_LOCF,
+    synd__ext_tscore_LOCF,
+    dsm__dep_LOCF_tscore,
+    dsm__anx_LOCF_tscore,
+    synd__anxdep_LOCF_tscore,
+    .direction = "down"
+  ) %>%
+  ungroup()
+```
+
+```{r}
+# Count of missing values in variables included in primary ordinal regression model
+colSums(is.na(merged_df %>% dplyr::select(
+  avg_school_socialmedia_hr_per_day,
+  ph_p_sds__dims_sum,
+  ph_p_sds__da_sum,
+  ph_p_sds_sum,
+  HHincomecat_3cat_LOCF, parenteduc_2cat_LOCF,
+  synd__int_tscore, synd__ext_tscore,
+  synd__int_tscore_LOCF, synd__ext_tscore_LOCF,
+  dsm__dep_LOCF_tscore, dsm__anx_LOCF_tscore, synd__anxdep_LOCF_tscore,
+  site
+)))
+
+```
+
+```{r}
+# View LOCF variables to check that the code worked
+merged_df %>% dplyr::select(participant_id, session_id, synd__int_tscore, synd__int_tscore_LOCF)
+```
+
+```{r}
+# Set reference groups for categorical covariates for the analysis
+merged_df <- merged_df %>%
+  dplyr::mutate(
+    sex = relevel(factor(sex), ref = "Female"),
+    race_5cat = relevel(factor(race_5cat), ref = "White"),
+    HHincomecat_3cat_LOCF = relevel(factor(HHincomecat_3cat_LOCF), ref = ">100k"),
+    parenteduc_2cat_LOCF = relevel(factor(parenteduc_2cat_LOCF), ref = "Some college or more")
+  )
+
+r1_merged_df <- r1_merged_df %>%
+  dplyr::mutate(
+    sex = relevel(factor(sex), ref = "Female"),
+    race_5cat = relevel(factor(race_5cat), ref = "White"),
+    HHincomecat_3cat_LOCF = relevel(factor(HHincomecat_3cat_LOCF), ref = ">100k"),
+    parenteduc_2cat_LOCF = relevel(factor(parenteduc_2cat_LOCF), ref = "Some college or more")
+  )
+```
+
+```{r}
+# Remove rows with any NAs in variables of interest
+cross_sectional_df <- merged_df %>%
+  tidyr::drop_na(
+    avg_school_socialmedia_hr_per_day,
+    age,
+    sex,
+    race_5cat,
+    HHincomecat_3cat_LOCF,
+    parenteduc_2cat_LOCF,
+    synd__int_tscore_LOCF,
+    ph_p_sds__dims_sum,
+    ph_p_sds_sum,
+    ph_y_mctq__sd__sleep_dur_win,
+    avg_socialmedia_hr_per_night
+  )
+
+r1_cross_sectional_df <- r1_merged_df %>%
+  tidyr::drop_na(
+    avg_school_socialmedia_hr_per_day,
+    age,
+    sex,
+    race_5cat,
+    HHincomecat_3cat_LOCF,
+    parenteduc_2cat_LOCF,
+    synd__int_tscore_LOCF,
+    ph_p_sds__dims_sum,
+    ph_p_sds_sum,
+    ph_y_mctq__sd__sleep_dur_win,
+    avg_socialmedia_hr_per_night
+  )
+```
+
+```{r}
+# Only include the last observation of each participant (this is the dataset used in the final analysis)
+cross_sectional_last_obs_df <- cross_sectional_df %>%
+  group_by(participant_id) %>%
+  slice_max(order_by = session_id, n = 1, with_ties = FALSE) %>%  # order study years in descending order
+  ungroup()
+
+r1_cross_sectional_last_obs_df <- r1_cross_sectional_df %>%
+  group_by(participant_id) %>%
+  slice_max(order_by = session_id, n = 1, with_ties = FALSE) %>%  # order study years in descending order
+  ungroup()
+```
+
+```{r}
+# Check sample size
+n_distinct(cross_sectional_last_obs_df$participant_id) # 425 participants in study sample
+n_distinct(r1_cross_sectional_last_obs_df$participant_id) # 425 participants in study sample
+```
+
+```{r}
+# Check which study years are used in analysis
+unique(cross_sectional_last_obs_df$session_id) # uses years 4-6
+```
+
+# Table 1
+```{r}
+# Attach labels
+label(cross_sectional_last_obs_df$age) <- "Age (years)"
+label(cross_sectional_last_obs_df$sex) <- "Sex"
+label(cross_sectional_last_obs_df$race_5cat) <- "Race"
+label(cross_sectional_last_obs_df$HHincomecat_3cat_LOCF) <- "Household income"
+label(cross_sectional_last_obs_df$parenteduc_2cat_LOCF) <- "Parent education"
+label(cross_sectional_last_obs_df$synd__int_tscore_LOCF) <- "Internalizing symptoms t-score"
+label(cross_sectional_last_obs_df$avg_school_socialmedia_hr_per_day) <- "Social media during school hours (hours/day)"
+label(cross_sectional_last_obs_df$avg_socialmedia_hr_per_night) <- "Nighttime social media use (hours/day)"
+label(cross_sectional_last_obs_df$ph_p_sds__dims_sum) <- "Disorders of initiating and maintaining sleep"
+label(cross_sectional_last_obs_df$ph_p_sds_sum) <- "Total sleep disturbance sum score"
+label(cross_sectional_last_obs_df$ph_y_mctq__sd__sleep_dur_win) <- "Average sleep duration (hours/day)"
+
+table1 <- table1(
+  ~ age + sex + race_5cat +
+    HHincomecat_3cat_LOCF + parenteduc_2cat_LOCF +
+    synd__int_tscore_LOCF +
+    avg_school_socialmedia_hr_per_day + avg_socialmedia_hr_per_night +
+    ph_p_sds__dims_sum +
+    ph_p_sds_sum + ph_y_mctq__sd__sleep_dur_win, 
+  data = cross_sectional_last_obs_df,
+  render.continuous = function(x) {
+    with(stats.default(x), c(
+      "Mean (SD)" = sprintf("%.2f (%.2f)", MEAN, SD)
+    ))
+  }
+)
+
+table1
+```
+
+# Table 2
+```{r}
+library(sandwich)
+library(lmtest)
+library(lavaan)
+```
+
+# Cross-sectional school social media hours and sleep before robust std
+```{r}
+# Linear regression N=425
+outcomes <- c(
+  "ph_p_sds__dims_sum",
+  "ph_p_sds_sum",
+  "ph_y_mctq__sd__sleep_dur_win"
+)
+
+predictors <- "avg_school_socialmedia_hr_per_day"
+
+model_grid <- tidyr::expand_grid(
+  outcome = outcomes,
+  predictor = predictors
+)
+
+models <- model_grid %>%
+  mutate(
+    model = map(
+      outcome,
+      \(outcome) {
+        lm(
+          as.formula(
+            paste(
+              outcome,
+              "~ avg_school_socialmedia_hr_per_day + age + sex + race_5cat +",
+              "HHincomecat_3cat_LOCF + parenteduc_2cat_LOCF + synd__int_tscore_LOCF"
+            )
+          ),
+          data = cross_sectional_last_obs_df
+        )
+      }
+    )
+  )
+
+results <- map_dfr(
+  seq_len(nrow(models)),
+  \(i) {
+
+    m <- models$model[[i]]
+
+    broom::tidy(
+      m,
+      conf.int = TRUE,
+      conf.method = "wald"
+    ) %>%
+      filter(term == models$predictor[[i]]) %>%
+      transmute(
+        outcome = models$outcome[[i]],
+        beta = round(estimate, 2),
+        CI_low = round(conf.low, 2),
+        CI_high = round(conf.high, 2),
+        p.value = round(p.value, 3),
+        n = nobs(m)
+      )
+  }
+)
+
+results
+```
+
+```{r}
+par(mfrow = c(2, 2))
+
+walk2(
+  models$model,
+  models$outcome,
+  \(m, outcome) {
+    plot(
+      fitted(m),
+      resid(m),
+      main = paste("Residuals vs Fitted:", outcome),
+      xlab = "Fitted values",
+      ylab = "Residuals",
+      pch = 19,
+      col = "steelblue"
+    )
+    abline(h = 0, lty = 2, col = "red")
+  }
+)
+
+par(mfrow = c(1, 1))
+```
+
+```{r}
+# Test multicollinearity between variables in each model. 
+# VIF = 1: no multicollinearity. 
+# VIF = 1-5: moderate/acceptable
+walk2(
+  models$model,
+  models$outcome,
+  \(m, outcome) {
+    cat("\n========================\n")
+    cat("Outcome:", outcome, "\n")
+    cat("========================\n")
+    print(vif(m))
+  }
+)
+
+```
+
+
+```{r}
+# Cook's distance (Any point with a Cook's distance greater than 1.0 is a highly influential outlier that requires investigation)
+cook_summary <- map2_dfr(
+  models$model,
+  models$outcome,
+  \(m, outcome) {
+    cd <- cooks.distance(m)
+
+    tibble(
+      outcome = outcome,
+      max_cooks_distance = max(cd),
+      cutoff = 4 / nobs(m),
+      n_influential = sum(cd > 4 / nobs(m))
+    )
+  }
+)
+
+cook_summary
+
+# Breusch–Pagan Test (heteroskedasticity)
+results <- map2_dfr(
+  models$model,
+  models$outcome,
+  \(m, outcome) {
+
+    bp <- bptest(m)
+
+    tibble(
+      outcome = outcome,
+      statistic = unname(bp$statistic),
+      df = unname(bp$parameter),
+      p.value = bp$p.value
+    )
+  }
+)
+
+results
+```
+
+```{r}
+# Plot histograms of outcome variables to visually assess distributional shape and potential skewness
+par(mfrow = c(3, 2))
+
+for (v in outcomes) {
+  hist(cross_sectional_last_obs_df[[v]],
+       main = v,
+       xlab = v,
+       col = "grey",
+       breaks = 30)
+}
+
+```
+
+```{r}
+# Plot boxplots of outcome variables to visually assess distributional shape and potential skewness
+boxplot(
+  cross_sectional_last_obs_df[outcomes],
+  las = 2,
+  col = "lightblue"
+)
+```
+
+# Table 2 results
+# Rerun models using robust standard errors to account for potential heteroscedasticity in the data 
+```{r}
+# Breusch–Pagan test significant for ph_y_mctq__sd__sleep_dur_win -> robust standard errors for these
+
+# Add robust standard errors
+outcomes <- c("ph_y_mctq__sd__sleep_dur_win")
+
+predictors <- "avg_school_socialmedia_hr_per_day"
+
+model_grid <- tidyr::expand_grid(
+  outcome = outcomes,
+  predictor = predictors
+)
+
+models_lm <- model_grid %>%
+  mutate(
+    model = map(
+      outcome,
+      \(outcome) {
+        lm_robust(
+          as.formula(
+            paste(
+              outcome,
+              "~ avg_school_socialmedia_hr_per_day + age + sex + race_5cat +",
+              "HHincomecat_3cat_LOCF + parenteduc_2cat_LOCF + synd__int_tscore_LOCF"
+            )
+          ),
+          data = cross_sectional_last_obs_df
+        )
+      }
+    )
+  )
+
+results <- map_dfr(
+  seq_len(nrow(models_lm)),
+  \(i) {
+
+    m <- models_lm$model[[i]]
+
+    broom::tidy(
+      m,
+      conf.int = TRUE,
+      conf.method = "wald"
+    ) %>%
+      filter(term == models_lm$predictor[[i]]) %>%
+      transmute(
+        outcome = models_lm$outcome[[i]],
+        beta = round(estimate, 3),
+        CI_low = round(conf.low, 2),
+        CI_high = round(conf.high, 2),
+        p.value = round(p.value, 3),
+        n = nobs(m)
+      )
+  }
+)
+
+results
+
+# Outcomes w/o robust standard errors
+outcomes <- c(
+  "ph_p_sds__dims_sum",
+  "ph_p_sds_sum"
+)
+
+predictors <- "avg_school_socialmedia_hr_per_day"
+
+model_grid <- tidyr::expand_grid(
+  outcome = outcomes,
+  predictor = predictors
+)
+
+models <- model_grid %>%
+  mutate(
+    model = map(
+      outcome,
+      \(outcome) {
+        lm(
+          as.formula(
+            paste(
+              outcome,
+              "~ avg_school_socialmedia_hr_per_day + age + sex + race_5cat +",
+              "HHincomecat_3cat_LOCF + parenteduc_2cat_LOCF + synd__int_tscore_LOCF"
+            )
+          ),
+          data = cross_sectional_last_obs_df
+        )
+      }
+    )
+  )
+
+results <- map_dfr(
+  seq_len(nrow(models)),
+  \(i) {
+
+    m <- models$model[[i]]
+
+    broom::tidy(
+      m,
+      conf.int = TRUE,
+      conf.method = "wald"
+    ) %>%
+      filter(term == models$predictor[[i]]) %>%
+      transmute(
+        outcome = models$outcome[[i]],
+        beta = round(estimate, 2),
+        CI_low = round(conf.low, 2),
+        CI_high = round(conf.high, 2),
+        p.value = round(p.value, 3),
+        n = nobs(m)
+      )
+  }
+)
+
+results
+```
+
+# Table 3 - Nighttime social media use as a mediator
+```{r}
+# Need to explicitly create dummy levels for categorical levels because lavaan doesn't do it automatically
+cross_last_dummy <- cross_sectional_last_obs_df %>%
+  mutate(
+    sex_male = as.numeric(sex == "Male"),
+    
+    race_asian = as.numeric(race_5cat == "Asian"),
+    race_black = as.numeric(race_5cat == "Black"),
+    race_hispanic = as.numeric(race_5cat == "Hispanic"),
+    race_other = as.numeric(race_5cat == "Other"),
+    # reference category stays omitted
+
+    hh_decline = as.numeric(HHincomecat_3cat_LOCF == "Decline to answer"),
+    hh_dontknow = as.numeric(HHincomecat_3cat_LOCF == "Don't know"),
+    hh_low = as.numeric(HHincomecat_3cat_LOCF == "<50k"),
+    hh_middle = as.numeric(HHincomecat_3cat_LOCF == "50k-100k"),
+    # reference category stays omitted
+
+    parenteduc_2 = as.numeric(parenteduc_2cat_LOCF == "High school or less")
+    # reference category stays omitted
+  )
+
+set.seed(12345)
+
+# SDS SUM #
+# mediator model
+night_med_disturb_sum <- '
+  avg_socialmedia_hr_per_night ~ a*avg_school_socialmedia_hr_per_day + sex_male + age + 
+    race_asian + race_black + race_hispanic + race_other + 
+    hh_decline + hh_dontknow + hh_low + hh_middle +
+    parenteduc_2 + synd__int_tscore_LOCF
+
+# outcome with mediator
+  ph_p_sds_sum ~ b*avg_socialmedia_hr_per_night + c*avg_school_socialmedia_hr_per_day + sex_male + age + 
+    race_asian + race_black + race_hispanic + race_other + 
+    hh_decline + hh_dontknow + hh_low + hh_middle +
+    parenteduc_2 + synd__int_tscore_LOCF
+
+  indirect := a*b
+  direct := c
+  total := indirect + direct
+  prop_mediated := indirect/total
+  
+'
+
+fit_night_med_disturb_sum <- sem(night_med_disturb_sum, data = cross_last_dummy, se = "bootstrap", bootstrap = 1000)
+
+results_night_med_disturb_sum <- parameterEstimates(
+  fit_night_med_disturb_sum,
+  standardized = TRUE,
+  ci = TRUE
+)
+
+# DIMS #
+# mediator model
+night_med_DIMS <- '
+  avg_socialmedia_hr_per_night ~ a*avg_school_socialmedia_hr_per_day + sex_male + age + 
+    race_asian + race_black + race_hispanic + race_other + 
+    hh_decline + hh_dontknow + hh_low + hh_middle +
+    parenteduc_2 + synd__int_tscore_LOCF
+
+# outcome with mediator
+  ph_p_sds__dims_sum ~ b*avg_socialmedia_hr_per_night + c*avg_school_socialmedia_hr_per_day + sex_male + age + 
+    race_asian + race_black + race_hispanic + race_other + 
+    hh_decline + hh_dontknow + hh_low + hh_middle +
+    parenteduc_2 + synd__int_tscore_LOCF
+
+  indirect := a*b
+  direct := c
+  total := indirect + direct
+  prop_mediated := indirect/total
+'
+
+fit_night_med_DIMS <- sem(night_med_DIMS, data = cross_last_dummy, se = "bootstrap", bootstrap = 1000)
+
+results_night_med_DIMS <- parameterEstimates(
+  fit_night_med_DIMS,
+  standardized = TRUE,
+  ci = TRUE
+)
+
+# Sleep duration 
+# mediator model
+night_med_sleep_dur <- '
+  avg_socialmedia_hr_per_night ~ a*avg_school_socialmedia_hr_per_day + sex_male + age + 
+    race_asian + race_black + race_hispanic + race_other + 
+    hh_decline + hh_dontknow + hh_low + hh_middle +
+    parenteduc_2 + synd__int_tscore_LOCF
+
+# outcome with mediator
+  ph_y_mctq__sd__sleep_dur_win ~ b*avg_socialmedia_hr_per_night + c*avg_school_socialmedia_hr_per_day + sex_male + age + 
+    race_asian + race_black + race_hispanic + race_other + 
+    hh_decline + hh_dontknow + hh_low + hh_middle +
+    parenteduc_2 + synd__int_tscore_LOCF
+
+  indirect := a*b
+  direct := c
+  total := indirect + direct
+  prop_mediated := indirect/total
+'
+
+fit_night_med_sleep_dur <- sem(night_med_sleep_dur, data = cross_last_dummy, se = "bootstrap", bootstrap = 1000)
+
+results_fit_night_med_sleep_dur <- parameterEstimates(
+  fit_night_med_sleep_dur,
+  standardized = TRUE,
+  ci = TRUE
+)
+```
+
+```{r}
+# See results
+results_night_med_disturb_sum %>%
+  filter(label %in% c("a", "b", "c", "indirect", "direct", "total")) %>%
+  dplyr::select(label, est, se, pvalue, ci.lower, ci.upper) %>%
+  mutate(
+    across(c(est, se, ci.lower, ci.upper), ~ round(.x, 2)),
+    pvalue = round(pvalue, 3)
+  )
+
+results_night_med_DIMS %>%
+  filter(label %in% c("a", "b", "c", "indirect", "direct", "total")) %>%
+  dplyr::select(label, est, se, pvalue, ci.lower, ci.upper) %>%
+  mutate(
+    across(c(est, se, ci.lower, ci.upper), ~ round(.x, 2)),
+    pvalue = round(pvalue, 3)
+  )
+
+results_fit_night_med_sleep_dur %>%
+  filter(label %in% c("a", "b", "c", "indirect", "direct", "total")) %>%
+  dplyr::select(label, est, se, pvalue, ci.lower, ci.upper) %>%
+  mutate(
+    across(c(est, se, ci.lower, ci.upper), ~ round(.x, 2)),
+    pvalue = round(pvalue, 3)
+  )
+
+```
+
+# Table S1
+```{r}
+# Appendix
+# Create new data frame with just exclusions (still a long dataset)
+demo_filtered <- demographics_df[!demographics_df$participant_id %in% cross_sectional_last_obs_df$participant_id, ]
+length(unique(demo_filtered$participant_id))
+
+# Take last observation of each participant ID to get unique observations
+# Demographics data is already imputed
+demo_filtered_last <- demo_filtered %>%
+  group_by(participant_id) %>%
+  slice_tail(n = 1) %>%
+  ungroup()
+
+nrow(demo_filtered_last)
+
+# Table 1 for exclusions
+label(demo_filtered_last$age) <- "Age (years)"
+label(demo_filtered_last$sex) <- "Sex"
+label(demo_filtered_last$race_5cat) <- "Race"
+label(demo_filtered_last$HHincomecat_3cat_LOCF) <- "Household income"
+label(demo_filtered_last$parenteduc_2cat_LOCF) <- "Parent education"
+
+table1_excl <- table1(
+  ~ age + sex + race_5cat +
+    HHincomecat_3cat_LOCF + parenteduc_2cat_LOCF,
+  data = demo_filtered_last,
+  render.continuous = function(x) {
+    with(stats.default(x), c(
+      "Mean (SD)" = sprintf("%.2f (%.2f)", MEAN, SD)
+    ))
+  }
+)
+
+print(table1_excl)
+```
+
+```{r}
+# Derive appendix p-values
+
+# create indicator variable called group, with two values excluded or included to differentiate
+demo_filtered_last$group <- "excluded"
+cross_sectional_last_obs_df$group <- "included"
+
+# The two dataframes have different columns so only keep the shared columns (basically keep the ones from demographics df)
+shared_cols <- intersect(names(demo_filtered_last), names(cross_sectional_last_obs_df))
+combined <- rbind(demo_filtered_last[, shared_cols], cross_sectional_last_obs_df[, shared_cols])
+table(combined$group)
+
+# T-tests and chi-square test
+t.test(age ~ group, data = combined)
+chisq.test(table(combined$sex, combined$group))
+chisq.test(table(combined$race_5cat, combined$group))
+chisq.test(table(combined$HHincomecat_3cat_LOCF, combined$group))
+chisq.test(table(combined$parenteduc_2cat_LOCF, combined$group))
+
+# Chi-square test combined in a single step
+combined$parenteduc_2cat_LOCF <- as.factor(as.character(combined$parenteduc_2cat_LOCF))
+chi_sq_combined <- combined[c("sex", "race_5cat", "HHincomecat_3cat_LOCF", "parenteduc_2cat_LOCF")]
+lapply(chi_sq_combined, function(x) chisq.test(table(x, combined$group)))
+table(combined$parenteduc_2cat_LOCF)
+
+```
+
+# Cronbach's alpha for SDSC and DIMS
+```{r}
+# List SDSC-related variables 
+sdsc_names <- grep(
+  "^ph_p_sds",
+  names(cross_sectional_last_obs_df),
+  value = TRUE
+)
+
+sdsc_names
+```
+
+```{r}
+# Select the individual SDSC items
+sdsc_total_items <- grep(
+  "^ph_p_sds__(da|dims|does|hyphy|sbd|swtd)_[0-9]{3}$",
+  names(cross_sectional_last_obs_df),
+  value = TRUE
+)
+
+# Select the DIMS items
+dims_items <- paste0(
+  "ph_p_sds__dims_",
+  sprintf("%03d", 1:7)
+)
+
+# Verify selection
+stopifnot(
+  length(sdsc_total_items) == 26,
+  all(dims_items %in% sdsc_total_items)
+)
+
+# Extract item-level data
+sdsc_data <- as.data.frame(
+  cross_sectional_last_obs_df[, sdsc_total_items]
+)
+
+dims_data <- as.data.frame(
+  cross_sectional_last_obs_df[, dims_items]
+)
+
+# Confirm items are numeric
+stopifnot(
+  all(vapply(sdsc_data, is.numeric, logical(1)))
+)
+
+# Check item range:
+# Verify special missing-value codes have been converted to missing
+lapply(sdsc_data, function(x) sort(unique(x)))
+
+# Exclude incomplete responses separately for each scale
+sdsc_complete <- sdsc_data[complete.cases(sdsc_data), , drop = FALSE]
+dims_complete <- dims_data[complete.cases(dims_data), , drop = FALSE]
+
+# Calculate Cronbach's alpha
+alpha_sdsc <- psych::alpha(
+  sdsc_complete,
+  check.keys = FALSE,
+  delete = FALSE
+)
+
+alpha_dims <- psych::alpha(
+  dims_complete,
+  check.keys = FALSE,
+  delete = FALSE
+)
+
+round(alpha_sdsc$total$raw_alpha, 2)  # SDSC total
+round(alpha_dims$total$raw_alpha, 2)  # DIMS
+```
+
+# Table S2 - adjust for general social media use
+# Cross-sectional school social media hours and sleep before robust std
+```{r}
+# Linear regression N=425
+outcomes <- c(
+  "ph_p_sds__dims_sum",
+  "ph_p_sds_sum",
+  "ph_y_mctq__sd__sleep_dur_win"
+)
+
+predictors <- "avg_school_socialmedia_hr_per_day"
+
+model_grid <- tidyr::expand_grid(
+  outcome = outcomes,
+  predictor = predictors
+)
+
+models <- model_grid %>%
+  mutate(
+    model = map(
+      outcome,
+      \(outcome) {
+        lm(
+          as.formula(
+            paste(
+              outcome,
+              "~ avg_school_socialmedia_hr_per_day + avg_nonschool_nonnight_socialmedia_hr_per_day + age + sex + race_5cat +",
+              "HHincomecat_3cat_LOCF + parenteduc_2cat_LOCF + synd__int_tscore_LOCF"
+            )
+          ),
+          data = r1_cross_sectional_last_obs_df
+        )
+      }
+    )
+  )
+
+results <- map_dfr(
+  seq_len(nrow(models)),
+  \(i) {
+
+    m <- models$model[[i]]
+
+    broom::tidy(
+      m,
+      conf.int = TRUE,
+      conf.method = "wald"
+    ) %>%
+      filter(term == models$predictor[[i]]) %>%
+      transmute(
+        outcome = models$outcome[[i]],
+        beta = round(estimate, 2),
+        CI_low = round(conf.low, 2),
+        CI_high = round(conf.high, 2),
+        p.value = round(p.value, 3),
+        n = nobs(m)
+      )
+  }
+)
+
+results
+```
+
+```{r}
+par(mfrow = c(2, 2))
+
+walk2(
+  models$model,
+  models$outcome,
+  \(m, outcome) {
+    plot(
+      fitted(m),
+      resid(m),
+      main = paste("Residuals vs Fitted:", outcome),
+      xlab = "Fitted values",
+      ylab = "Residuals",
+      pch = 19,
+      col = "steelblue"
+    )
+    abline(h = 0, lty = 2, col = "red")
+  }
+)
+
+par(mfrow = c(1, 1))
+```
+
+```{r}
+# Test multicollinearity between variables in each model. 
+# VIF = 1: no multicollinearity. 
+# VIF = 1-5: moderate/acceptable
+walk2(
+  models$model,
+  models$outcome,
+  \(m, outcome) {
+    cat("\n========================\n")
+    cat("Outcome:", outcome, "\n")
+    cat("========================\n")
+    print(vif(m))
+  }
+)
+
+```
+
+
+```{r}
+# Cook's distance (Any point with a Cook's distance greater than 1.0 is a highly influential outlier that requires investigation)
+cook_summary <- map2_dfr(
+  models$model,
+  models$outcome,
+  \(m, outcome) {
+    cd <- cooks.distance(m)
+
+    tibble(
+      outcome = outcome,
+      max_cooks_distance = max(cd),
+      cutoff = 4 / nobs(m),
+      n_influential = sum(cd > 4 / nobs(m))
+    )
+  }
+)
+
+cook_summary
+
+# Breusch–Pagan Test (heteroskedasticity)
+results <- map2_dfr(
+  models$model,
+  models$outcome,
+  \(m, outcome) {
+
+    bp <- bptest(m)
+
+    tibble(
+      outcome = outcome,
+      statistic = unname(bp$statistic),
+      df = unname(bp$parameter),
+      p.value = bp$p.value
+    )
+  }
+)
+
+results
+```
+
+```{r}
+# Plot histograms of outcome variables to visually assess distributional shape and potential skewness
+par(mfrow = c(3, 2))
+
+for (v in outcomes) {
+  hist(cross_sectional_last_obs_df[[v]],
+       main = v,
+       xlab = v,
+       col = "grey",
+       breaks = 30)
+}
+
+```
+
+```{r}
+# Plot boxplots of outcome variables to visually assess distributional shape and potential skewness
+boxplot(
+  cross_sectional_last_obs_df[outcomes],
+  las = 2,
+  col = "lightblue"
+)
+
+```
+
+# Table S2 results
+# Rerun models using robust standard errors to account for potential heteroscedasticity in the data 
+```{r}
+# Breusch–Pagan test significant for ph_y_mctq__sd__sleep_dur_win -> robust standard errors for these
+
+# Add robust standard errors
+outcomes <- c("ph_y_mctq__sd__sleep_dur_win")
+
+predictors <- "avg_school_socialmedia_hr_per_day"
+
+model_grid <- tidyr::expand_grid(
+  outcome = outcomes,
+  predictor = predictors
+)
+
+models_lm <- model_grid %>%
+  mutate(
+    model = map(
+      outcome,
+      \(outcome) {
+        lm_robust(
+          as.formula(
+            paste(
+              outcome,
+              "~ avg_school_socialmedia_hr_per_day + avg_nonschool_nonnight_socialmedia_hr_per_day + age + sex + race_5cat +",
+              "HHincomecat_3cat_LOCF + parenteduc_2cat_LOCF + synd__int_tscore_LOCF"
+            )
+          ),
+          data = r1_cross_sectional_last_obs_df
+        )
+      }
+    )
+  )
+
+results <- map_dfr(
+  seq_len(nrow(models_lm)),
+  \(i) {
+
+    m <- models_lm$model[[i]]
+
+    broom::tidy(
+      m,
+      conf.int = TRUE,
+      conf.method = "wald"
+    ) %>%
+      filter(term == models_lm$predictor[[i]]) %>%
+      transmute(
+        outcome = models_lm$outcome[[i]],
+        beta = round(estimate, 3),
+        CI_low = round(conf.low, 2),
+        CI_high = round(conf.high, 2),
+        p.value = round(p.value, 3),
+        n = nobs(m)
+      )
+  }
+)
+
+results
+
+# Outcomes w/o robust standard errors
+outcomes <- c(
+  "ph_p_sds__dims_sum",
+  "ph_p_sds_sum"
+)
+
+predictors <- "avg_school_socialmedia_hr_per_day"
+
+model_grid <- tidyr::expand_grid(
+  outcome = outcomes,
+  predictor = predictors
+)
+
+models <- model_grid %>%
+  mutate(
+    model = map(
+      outcome,
+      \(outcome) {
+        lm(
+          as.formula(
+            paste(
+              outcome,
+              "~ avg_school_socialmedia_hr_per_day + avg_nonschool_nonnight_socialmedia_hr_per_day + age + sex + race_5cat +",
+              "HHincomecat_3cat_LOCF + parenteduc_2cat_LOCF + synd__int_tscore_LOCF"
+            )
+          ),
+          data = r1_cross_sectional_last_obs_df
+        )
+      }
+    )
+  )
+
+results <- map_dfr(
+  seq_len(nrow(models)),
+  \(i) {
+
+    m <- models$model[[i]]
+
+    broom::tidy(
+      m,
+      conf.int = TRUE,
+      conf.method = "wald"
+    ) %>%
+      filter(term == models$predictor[[i]]) %>%
+      transmute(
+        outcome = models$outcome[[i]],
+        beta = round(estimate, 2),
+        CI_low = round(conf.low, 2),
+        CI_high = round(conf.high, 2),
+        p.value = round(p.value, 3),
+        n = nobs(m)
+      )
+  }
+)
+
+results
+```
+
+#Table S3 - Nighttime social media use as a mediator
+```{r}
+# Need to explicitly create dummy levels for categorical levels because lavaan doesn't do it automatically
+r1_cross_last_dummy <- r1_cross_sectional_last_obs_df %>%
+  mutate(
+    sex_male = as.numeric(sex == "Male"),
+    
+    race_asian = as.numeric(race_5cat == "Asian"),
+    race_black = as.numeric(race_5cat == "Black"),
+    race_hispanic = as.numeric(race_5cat == "Hispanic"),
+    race_other = as.numeric(race_5cat == "Other"),
+    # reference category stays omitted
+
+    hh_decline = as.numeric(HHincomecat_3cat_LOCF == "Decline to answer"),
+    hh_dontknow = as.numeric(HHincomecat_3cat_LOCF == "Don't know"),
+    hh_low = as.numeric(HHincomecat_3cat_LOCF == "<50k"),
+    hh_middle = as.numeric(HHincomecat_3cat_LOCF == "50k-100k"),
+    # reference category stays omitted
+
+    parenteduc_2 = as.numeric(parenteduc_2cat_LOCF == "High school or less")
+    # reference category stays omitted
+  )
+
+set.seed(12345)
+
+# SDS SUM #
+# mediator model
+night_med_disturb_sum <- '
+  avg_socialmedia_hr_per_night ~ a*avg_school_socialmedia_hr_per_day + avg_nonschool_nonnight_socialmedia_hr_per_day + sex_male + age + 
+    race_asian + race_black + race_hispanic + race_other + 
+    hh_decline + hh_dontknow + hh_low + hh_middle +
+    parenteduc_2 + synd__int_tscore_LOCF
+
+# outcome with mediator
+  ph_p_sds_sum ~ b*avg_socialmedia_hr_per_night + c*avg_school_socialmedia_hr_per_day + avg_nonschool_nonnight_socialmedia_hr_per_day + sex_male + age + 
+    race_asian + race_black + race_hispanic + race_other + 
+    hh_decline + hh_dontknow + hh_low + hh_middle +
+    parenteduc_2 + synd__int_tscore_LOCF
+
+  indirect := a*b
+  direct := c
+  total := indirect + direct
+  prop_mediated := indirect/total
+  
+'
+
+fit_night_med_disturb_sum <- sem(night_med_disturb_sum, data = r1_cross_last_dummy, se = "bootstrap", bootstrap = 1000)
+
+results_night_med_disturb_sum <- parameterEstimates(
+  fit_night_med_disturb_sum,
+  standardized = TRUE,
+  ci = TRUE
+)
+
+# DIMS #
+# mediator model
+night_med_DIMS <- '
+  avg_socialmedia_hr_per_night ~ a*avg_school_socialmedia_hr_per_day + avg_nonschool_nonnight_socialmedia_hr_per_day + sex_male + age + 
+    race_asian + race_black + race_hispanic + race_other + 
+    hh_decline + hh_dontknow + hh_low + hh_middle +
+    parenteduc_2 + synd__int_tscore_LOCF
+
+#outcome with mediator
+  ph_p_sds__dims_sum ~ b*avg_socialmedia_hr_per_night + c*avg_school_socialmedia_hr_per_day + avg_nonschool_nonnight_socialmedia_hr_per_day + sex_male + age + 
+    race_asian + race_black + race_hispanic + race_other + 
+    hh_decline + hh_dontknow + hh_low + hh_middle +
+    parenteduc_2 + synd__int_tscore_LOCF
+
+  indirect := a*b
+  direct := c
+  total := indirect + direct
+  prop_mediated := indirect/total
+'
+
+fit_night_med_DIMS <- sem(night_med_DIMS, data = r1_cross_last_dummy, se = "bootstrap", bootstrap = 1000)
+
+results_night_med_DIMS <- parameterEstimates(
+  fit_night_med_DIMS,
+  standardized = TRUE,
+  ci = TRUE
+)
+
+# Sleep duration #
+# mediator model
+night_med_sleep_dur <- '
+  avg_socialmedia_hr_per_night ~ a*avg_school_socialmedia_hr_per_day + avg_nonschool_nonnight_socialmedia_hr_per_day + sex_male + age + 
+    race_asian + race_black + race_hispanic + race_other + 
+    hh_decline + hh_dontknow + hh_low + hh_middle +
+    parenteduc_2 + synd__int_tscore_LOCF
+
+# outcome with mediator
+  ph_y_mctq__sd__sleep_dur_win ~ b*avg_socialmedia_hr_per_night + c*avg_school_socialmedia_hr_per_day + avg_nonschool_nonnight_socialmedia_hr_per_day + sex_male + age + 
+    race_asian + race_black + race_hispanic + race_other + 
+    hh_decline + hh_dontknow + hh_low + hh_middle +
+    parenteduc_2 + synd__int_tscore_LOCF
+
+  indirect := a*b
+  direct := c
+  total := indirect + direct
+  prop_mediated := indirect/total
+'
+
+fit_night_med_sleep_dur <- sem(night_med_sleep_dur, data = r1_cross_last_dummy, se = "bootstrap", bootstrap = 1000)
+
+results_fit_night_med_sleep_dur <- parameterEstimates(
+  fit_night_med_sleep_dur,
+  standardized = TRUE,
+  ci = TRUE
+)
+```
+
+```{r}
+# See results
+results_night_med_disturb_sum %>%
+  filter(label %in% c("a", "b", "c", "indirect", "direct", "total")) %>%
+  dplyr::select(label, est, se, pvalue, ci.lower, ci.upper) %>%
+  mutate(
+    across(c(est, se, ci.lower, ci.upper), ~ round(.x, 2)),
+    pvalue = round(pvalue, 3)
+  )
+
+results_night_med_DIMS %>%
+  filter(label %in% c("a", "b", "c", "indirect", "direct", "total")) %>%
+  dplyr::select(label, est, se, pvalue, ci.lower, ci.upper) %>%
+  mutate(
+    across(c(est, se, ci.lower, ci.upper), ~ round(.x, 2)),
+    pvalue = round(pvalue, 3)
+  )
+
+results_fit_night_med_sleep_dur %>%
+  filter(label %in% c("a", "b", "c", "indirect", "direct", "total")) %>%
+  dplyr::select(label, est, se, pvalue, ci.lower, ci.upper) %>%
+  mutate(
+    across(c(est, se, ci.lower, ci.upper), ~ round(.x, 2)),
+    pvalue = round(pvalue, 3)
+  )
+
+```
+
