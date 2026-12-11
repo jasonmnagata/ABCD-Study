@@ -1,0 +1,440 @@
+
+# Author: Jennifer Wong
+# Start Date: 12/7/27
+# Version: R 2025.05.1+513 (2025.05.1+513)
+# Datasets used: final_EARS_df.csv, derived from ears_appusage_logs.csv, ears_appusage2_logs.csv, tbl_dict_app_exclusions.csv, tbl_dict_app_system.csv, ph_y_mctq school start time y2-y7 long.csv
+# Task: Obtain other social media use covariate
+
+```{r}
+###################### Load libraries
+library(dplyr)
+library(tidyr)
+library(timeDate)
+library(hms)
+library(lubridate)
+library(ggplot2)
+library(haven)
+library(clipr)
+library(arrow)
+```
+
+```{r}
+###################### Read in data
+final_EARS_df <-  read_parquet("/Users/jhwon/Downloads/UCSF/ABCD 7.0/Novel Technologies/EARS/final_EARS_df.parquet")
+```
+
+
+```{r}
+# Quality control check: for collection windows with >1 app sharing the same start/end times, only one observation should retain foreground time and the others should be NA to prevent double counting.
+# ids <- c(
+#   "sub-030W95VP", "sub-06DJHEV0", "sub-0CRTHE21",
+#   "sub-3HD4CYJV", "sub-3ZHEYRWE", "sub-4A443KDZ",
+#   "sub-4NVN1B5J", "sub-65V1Z314", "sub-6J8LBGU5",
+#   "sub-81R15GP2", "sub-857VP9C8", "sub-ALY5B82T",
+#   "sub-CZGRXUKT", "sub-FBU7WX6N", "sub-NWYK8ZNE",
+#   "sub-V0BGPHNW", "sub-XU6572VY"
+# )
+# 
+# final_EARS_df_subset <- final_EARS_df %>%
+#   filter(participant_id %in% ids) %>%
+#   group_by(
+#     participant_id,
+#     session_id,
+#     dtt_start_window,
+#     dtt_end_window
+#   ) %>%
+#   filter(n_distinct(app) > 1)
+
+```
+
+```{r}
+# Check number of participants by study year 
+final_EARS_df %>%
+  distinct(participant_id, session_id) %>%
+  count(session_id)
+```
+
+```{r}
+####################### Load school start time from MCTQ
+school_start_time_df <- readr::read_csv("C:/Users/jhwon/Downloads/UCSF/ABCD 7.0/Novel Technologies/EARS/ph_y_mctq school start time y2-y7 long.csv")
+```
+
+```{r}
+# Rename windows
+final_EARS_df <- final_EARS_df %>%
+  rename(
+    dtt_start_window = dtt_window_start,
+    dtt_end_window = dtt_window_end
+         )
+```
+
+```{r}
+# Generate day labels to count days recorded
+day_labels_all_apps <- final_EARS_df %>%
+  mutate(start_date = as.Date(dtt_start_window)) %>%  # create start date variable
+  distinct(participant_id, session_id, start_date) %>%  # removes duplicate rows that have the same values in all three columns
+  arrange(participant_id, session_id, start_date) %>%
+  group_by(participant_id, session_id) %>%
+  mutate(day_num = row_number()) %>% # creates a running index (1, 2, 3, …) within each group
+  ungroup()  
+
+#required to have data for at least 3 days, first 21 days 
+eligible_participants_3_day <- final_EARS_df %>%
+  mutate(start_date = as.Date(dtt_start_window)) %>%  # create start date variable
+  left_join(day_labels_all_apps, by = c("participant_id", "start_date", "session_id"))%>%
+  filter(day_num<22)%>%
+  ungroup()%>%
+  group_by(participant_id, session_id)%>%
+  summarize(max=max(day_num))%>%
+  filter(max>2)%>%
+  distinct(participant_id, session_id) %>% 
+  ungroup()
+```
+
+```{r}
+###################### Define holiday exclusions only up to the latest observed date in the dataset
+# Find the latest date within the dataset 
+as.Date(max(final_EARS_df$dtt_end_window, na.rm = TRUE))   # latest date is "2025-08-23" - will take into account this date in next code chunk
+
+# Combine all holiday breaks into a single exclusion vector
+exclude_dates <- c(
+  # 2022
+  seq(as.Date("2022-09-05"), as.Date("2022-09-05"), by = "day"),  # Labor Day
+  seq(as.Date("2022-10-10"), as.Date("2022-10-10"), by = "day"),  # Columbus Day
+  seq(as.Date("2022-11-11"), as.Date("2022-11-11"), by = "day"),  # Veterans Day
+  seq(as.Date("2022-11-21"), as.Date("2022-11-25"), by = "day"),  # Thanksgiving Week
+  seq(as.Date("2022-12-19"), as.Date("2022-12-31"), by = "day"),  # Christmas Week
+  
+  # 2023
+  seq(as.Date("2023-01-01"), as.Date("2023-01-13"), by = "day"),  # New Year’s Week
+  seq(as.Date("2023-01-16"), as.Date("2023-01-16"), by = "day"),  # MLK Day
+  seq(as.Date("2023-02-20"), as.Date("2023-02-20"), by = "day"),  # Washington’s Birthday
+  seq(as.Date("2023-05-29"), as.Date("2023-05-29"), by = "day"),  # Memorial Day
+  seq(as.Date("2023-06-19"), as.Date("2023-06-19"), by = "day"),  # Juneteenth
+  seq(as.Date("2023-07-04"), as.Date("2023-07-04"), by = "day"),  # Independence Day
+  seq(as.Date("2023-09-04"), as.Date("2023-09-04"), by = "day"),  # Labor Day
+  seq(as.Date("2023-10-09"), as.Date("2023-10-09"), by = "day"),  # Columbus Day
+  seq(as.Date("2023-11-10"), as.Date("2023-11-10"), by = "day"),  # Veterans Day
+  seq(as.Date("2023-11-20"), as.Date("2023-11-24"), by = "day"),  # Thanksgiving Week
+  seq(as.Date("2023-12-18"), as.Date("2023-12-31"), by = "day"),  # Christmas Week
+  
+  # 2024
+  seq(as.Date("2024-01-01"), as.Date("2024-01-12"), by = "day"),  # New Year’s Week   
+  seq(as.Date("2024-01-15"), as.Date("2024-01-15"), by = "day"),  # MLK Day
+  seq(as.Date("2024-02-19"), as.Date("2024-02-19"), by = "day"),  # Washington’s Birthday
+  seq(as.Date("2024-05-27"), as.Date("2024-05-27"), by = "day"),  # Memorial Day
+  seq(as.Date("2024-06-19"), as.Date("2024-06-19"), by = "day"),  # Juneteenth
+  seq(as.Date("2024-07-04"), as.Date("2024-07-04"), by = "day"),  # Independence Day
+  seq(as.Date("2024-09-02"), as.Date("2024-09-02"), by = "day"),  # Labor Day
+  seq(as.Date("2024-10-14"), as.Date("2024-10-14"), by = "day"),  # Columbus Day
+  seq(as.Date("2024-11-11"), as.Date("2024-11-11"), by = "day"),  # Veterans Day
+  seq(as.Date("2024-11-25"), as.Date("2024-11-29"), by = "day"),  # Thanksgiving Week
+  seq(as.Date("2024-12-16"), as.Date("2024-12-31"), by = "day"),  # Christmas Week 
+  
+  # 2025
+  seq(as.Date("2025-01-01"), as.Date("2025-01-10"), by = "day"),  # New Year’s Week        
+  seq(as.Date("2025-01-20"), as.Date("2025-01-20"), by = "day"),  # MLK Day
+  seq(as.Date("2025-02-17"), as.Date("2025-02-17"), by = "day"),  # Washington’s Birthday
+  seq(as.Date("2025-05-26"), as.Date("2025-05-26"), by = "day"),  # Memorial Day
+  seq(as.Date("2025-06-19"), as.Date("2025-06-19"), by = "day"),  # Juneteenth
+  seq(as.Date("2025-07-04"), as.Date("2025-07-04"), by = "day"))  # Independence Day
+
+```
+
+```{r}
+####################### Generate school dataframe which includes all the app usage excluding systems and etc.
+school_df <- final_EARS_df %>%
+  mutate(start_date = as.Date(dtt_start_window)) %>% # create start date variable based on recording
+  mutate(usage_day = days) %>% # create start date after separating observations that span multiple days
+  left_join(day_labels_all_apps, by = c("participant_id", "start_date", "session_id"))%>%
+  right_join(eligible_participants_3_day, by = c("participant_id", "session_id"))%>%
+  filter(day_num < 22) %>%
+  mutate(across(where(is.labelled), ~ as_factor(.)),
+         day_of_week = weekdays(usage_day),
+         school_session = case_when(
+           # In date range from Sept 2022 to August 2025 (avoid 2020-2022 for COVID-19)
+           (usage_day >= as.Date("2022-09-01") & usage_day <= as.Date("2025-08-23")) &
+             
+             # Include weekdays only, not weekends
+             (day_of_week %in% c("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")) &
+
+            # Month inclusions
+             (
+                 # include all of February and October
+                 (month(usage_day) %in% c(10, 2)) |
+                  # 2022
+                  (year(usage_day) == 2022 & month(usage_day) == 9 & day(usage_day) >= 19) |  # last two weeks of September
+                  (year(usage_day) == 2022 & month(usage_day) == 11 & day(usage_day) <= 18) | # first 4 days + two weeks of November (Thanksgiving 11/24)
+                  (year(usage_day) == 2022 & month(usage_day) == 12 & day(usage_day) <= 16) | # first two days + two weeks of December
+                  
+                  # 2023
+                  (year(usage_day) == 2023 & month(usage_day) == 1 & day(usage_day) >= 16) | # last two days + two weeks of January
+                  (year(usage_day) == 2023 & month(usage_day) == 5 & day(usage_day) <= 12) | # first two weeks of May
+                  (year(usage_day) == 2023 & month(usage_day) == 9 & day(usage_day) >= 18) | # last two weeks of September
+                  (year(usage_day) == 2023 & month(usage_day) == 11 & day(usage_day) <= 17) | # first three days + two weeks of November (Thanksgiving 11/23)
+                  (year(usage_day) == 2023 & month(usage_day) == 12 & day(usage_day) <= 15) | # first one day + two weeks of December
+                    
+                  # 2024
+                  (year(usage_day) == 2024 & month(usage_day) == 1 & day(usage_day) >= 15) | # last three weeks of January
+                  (year(usage_day) == 2024 & month(usage_day) == 5 & day(usage_day) <= 17) | # first two weeks of May
+                  (year(usage_day) == 2024 & month(usage_day) == 9 & day(usage_day) >= 16) | # last one day + two weeks of September
+                  (year(usage_day) == 2024 & month(usage_day) == 11 & day(usage_day) <= 22) | # first one day and three weeks of November (Thanksgiving 11/28)
+                  (year(usage_day) == 2024 & month(usage_day) == 12 & day(usage_day) <= 13) | # first two weeks of December
+                  
+                  # 2025
+                  (year(usage_day) == 2025 & month(usage_day) == 1 & day(usage_day) >= 13) | # last three weeks of January
+                  (year(usage_day) == 2025 & month(usage_day) == 5 & day(usage_day) <= 16)  # first two days + two weeks of May
+             ) &
+             # Exclude predefined holidays and break periods
+             !(usage_day %in% exclude_dates) ~ TRUE,
+           TRUE ~ FALSE)) %>%
+  # only include observations during school
+  filter(school_session == T) %>%
+  # require >= 2 unique school days - followed Dmitri's and Lauren's paper and 2 or more school days
+  group_by(participant_id, session_id) %>%
+  filter(n_distinct(usage_day) >= 2) %>%
+  ungroup() %>%
+  #  Compute derived duration variables (foreground and collection time)
+  mutate(min_foreground = (weighted_sec_foreground_no_double_counting/60),    # minutes
+         hr_foreground = (weighted_sec_foreground_no_double_counting/(3600)), # hour
+         collection_time_hr = as.numeric(dtt_end_window - dtt_start_window, units = "hours"),
+         collection_time_min = as.numeric(dtt_end_window - dtt_start_window, units = "mins"),
+         collection_time_sec = as.numeric(dtt_end_window - dtt_start_window, units = "secs")) 
+```
+
+```{r}
+####################### Calculating Proportion Time for observations that span multiple days
+# Daily time window; assumption that school ends at 14:30:00
+window_end_time <- hms::as_hms("14:30:00")
+
+final_school_expanded_df <- school_df %>%
+  # merge start times for each person
+  left_join(school_start_time_df, by = c("participant_id", "session_id")) %>%
+  # drop observations where subject with NA school start time or extreme start times (N=6)
+  filter(school_start_time_LOCF < window_end_time) %>%
+  # calculate proportion times
+  mutate(
+    school_window_start = as_datetime(as.Date(days)) + hms::as_hms(school_start_time_LOCF), # create school start time by combining the date and time
+    school_window_end   = as_datetime(as.Date(days)) + hms::as_hms("14:30:00"), # create school end time
+    overlap_start = pmax(day_start, school_window_start), # take whichever time is later: the start of the observation window or the start of school
+    overlap_end   = pmin(day_end, school_window_end), # choose whichever ends first
+    overlap_secs  = pmax(0, as.numeric(overlap_end - overlap_start, units = "secs")), # calculate portion of the data window that occurs during school
+    day_secs = pmax(0, as.numeric(day_end - day_start, units = "secs")), # overlap of 24H since we have observations that span multiple days
+    collection_time_sec = as.numeric(dtt_end_window - dtt_start_window, units = "secs"), # calculate total length of the data collection window
+    prop_in_school_window = overlap_secs / collection_time_sec, # proportion of the data collection window that falls during school
+    prop_in_day_window = day_secs /  collection_time_sec,
+    total_sec_foreground = prop_in_day_window*weighted_sec_foreground_no_double_counting,
+    total_min_foreground = prop_in_day_window*min_foreground,
+    school_sec_foreground = prop_in_school_window*weighted_sec_foreground_no_double_counting,
+    school_min_foreground = prop_in_school_window*min_foreground
+  )
+
+# Look at participants with high times
+df <- final_school_expanded_df %>%
+  filter(participant_id == "sub-4CLN1AC5",
+         session_id == "ses-06A")
+
+df2 <- final_school_expanded_df %>%
+  filter(participant_id == "sub-3HD4CYJV",
+          session_id == "ses-06A")
+
+# 7 participants removed
+anti_join(
+  school_df %>% distinct(participant_id),
+  final_school_expanded_df %>% distinct(participant_id),
+  by = "participant_id"
+)
+
+# See why they were removed
+school_df %>%
+  left_join(school_start_time_df, by = c("participant_id", "session_id")) %>%
+  semi_join(
+    school_df %>%
+      distinct(participant_id) %>%
+      anti_join(
+        final_school_expanded_df %>% distinct(participant_id),
+        by = "participant_id"
+      ),
+    by = "participant_id"
+  ) %>%
+  distinct(participant_id, session_id, school_start_time_LOCF)
+
+```
+
+```{r}
+# Create other-time social media (non-school and non-nighttime social media use):
+# Includes use from 6 AM to school start, and 2:30 PM to 7 PM
+# Uses the same eligible school-day records as the school exposure
+
+other_time_daily_df <- final_school_expanded_df %>%
+  mutate(
+    # Use the time zone already present in the school timestamps
+    day_midnight = lubridate::floor_date(school_window_end, "day"),
+
+    morning_start = day_midnight + lubridate::hours(6),
+    morning_end = pmax(morning_start, school_window_start),
+
+    afternoon_start = school_window_end,
+    afternoon_end = day_midnight + lubridate::hours(19),
+
+    # Overlap of each recording segment with the remaining hours
+    morning_overlap_sec = pmax(
+      0,
+      as.numeric(
+        pmin(day_end, morning_end) -
+          pmax(day_start, morning_start),
+        units = "secs"
+      )
+    ),
+
+    afternoon_overlap_sec = pmax(
+      0,
+      as.numeric(
+        pmin(day_end, afternoon_end) -
+          pmax(day_start, afternoon_start),
+        units = "secs"
+      )
+    ),
+
+    other_overlap_sec =
+      morning_overlap_sec + afternoon_overlap_sec,
+
+    # Same proportional-allocation approach as the school exposure
+    other_sec_foreground = if_else(
+      is.finite(collection_time_sec) & collection_time_sec > 0,
+      weighted_sec_foreground_no_double_counting *
+        other_overlap_sec / collection_time_sec,
+      NA_real_
+    )
+  ) %>%
+  group_by(participant_id, session_id, days) %>%
+  summarise(
+    # Preserve recorded days with no social-app use as zero
+    # Do not convert a day with no usable foreground data to zero
+    daily_other_socialmedia_hr = if (
+      any(is.finite(other_sec_foreground))
+    ) {
+      sum(
+        other_sec_foreground[
+          !is.na(category) & category == "social"
+        ],
+        na.rm = TRUE
+      ) / 3600
+    } else {
+      NA_real_
+    },
+    .groups = "drop"
+  )
+
+# Average over eligible school days within each participant-session
+other_time_covariate <- other_time_daily_df %>%
+  group_by(participant_id, session_id) %>%
+  summarise(
+    other_time_recorded_days =
+      sum(!is.na(daily_other_socialmedia_hr)),
+
+    avg_nonschool_nonnight_socialmedia_hr_per_day =
+      if (all(is.na(daily_other_socialmedia_hr))) {
+        NA_real_
+      } else {
+        mean(daily_other_socialmedia_hr, na.rm = TRUE)
+      },
+
+    .groups = "drop"
+  )
+
+# Replace any previously calculated version in merged_df
+merged_df <- merged_df %>%
+  dplyr::select(
+    -any_of(c(
+      "avg_nonschool_nonnight_socialmedia_hr_per_day",
+      "other_time_recorded_days"
+    ))
+  ) %>%
+  left_join(
+    other_time_covariate,
+    by = c("participant_id", "session_id")
+  )
+
+# Assess
+summary(
+  merged_df$avg_nonschool_nonnight_socialmedia_hr_per_day
+)
+
+```
+
+```{r}
+####################### School data frame prep - calculate average school phone time per day in hours and minutes for analyses
+model_school_df <- final_school_expanded_df %>%
+  group_by(participant_id, session_id, days) %>%
+  summarise(
+    # School phone use and total general use
+    daily_school_hr = sum(school_sec_foreground, na.rm = TRUE) / 3600,
+    
+    # School social media use and total social media use
+    daily_school_social_hr =
+      sum(school_sec_foreground[category == "social"], na.rm = TRUE) / 3600,
+
+    # School and general non-social media use
+    daily_school_nonsocialmedia_hr = sum(school_sec_foreground[category != "social"], na.rm = TRUE) / 3600,
+
+    # School and general video gaming (gameaction, gamepuzzle, gamesports, etc.)
+    daily_school_videogame_hr =
+      sum(school_sec_foreground[grepl("game", category)], na.rm = TRUE) / 3600,
+    .groups = "drop",
+  ) %>%
+
+  group_by(participant_id, session_id) %>%
+  summarise(
+    recorded_days = n(),
+    # Average school phone use in hours per day
+    avg_school_phone_hr_per_day = mean(daily_school_hr, na.rm = TRUE),
+
+    # Average school social media use in hours per day
+    avg_school_socialmedia_hr_per_day  = mean(daily_school_social_hr, na.rm = TRUE),
+
+    # Average school non-social media use in hours per day   
+    avg_school_nonsocialmedia_hr_per_day = mean(daily_school_nonsocialmedia_hr, na.rm = TRUE),
+
+    # Average school video gaming in hours per day  
+    avg_school_videogame_hr_per_day  = mean(daily_school_videogame_hr, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+```
+
+```{r}
+model_school_df <- model_school_df %>%
+  left_join(
+    other_time_covariate,
+    by = c("participant_id", "session_id")
+  )
+```
+
+```{r}
+# Check distribution (maximums don't exceed assumed school hour window of 8 hours)
+summary(model_school_df$avg_school_phone_hr_per_day)
+summary(model_school_df$avg_school_socialmedia_hr_per_day)
+summary(model_school_df$avg_school_nonsocialmedia_hr_per_day)
+summary(model_school_df$avg_school_videogame_hr_per_day)
+```
+
+```{r}
+# Check the number of unique participants
+n_distinct(model_school_df$participant_id) # N=973
+```
+
+```{r}
+# Save data set so I can reuse without having to re-run everything
+model_school_df %>% readr::write_csv("/Users/jhwon/Downloads/UCSF/ABCD 7.0/school_EARS_other_socialmedia.csv",na="")
+```
+
+
+
+
+
+
+
+
+
+

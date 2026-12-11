@@ -1,0 +1,424 @@
+
+# Author: Jennifer Wong
+# Start Date: 12/7/27
+# Version: R 2025.05.1+513 (2025.05.1+513)
+# Datasets used: final_EARS_df.csv, derived from ears_appusage_logs.csv, ears_appusage2_logs.csv, tbl_dict_app_exclusions.csv, tbl_dict_app_system.csv, ph_y_mctq school start time y2-y7 long.csv
+# Output: school smartphone ears app categories.csv total school and 24H smartphone time EARS.csv
+# Task: Clean EARS usage log data with alternative window of 7pm to 6am for social media and sleep revisions
+
+```{r}
+###################### Load libraries
+library(dplyr)
+library(tidyr)
+library(timeDate)
+library(hms)
+library(lubridate)
+library(ggplot2)
+library(haven)
+library(clipr)
+library(arrow)
+```
+
+```{r}
+###################### Read in data
+final_EARS_df <-  read_parquet("/Users/jhwon/Downloads/UCSF/ABCD 7.0/Novel Technologies/EARS/final_EARS_df.parquet")
+```
+
+```{r}
+# Rename windows
+final_EARS_df <- final_EARS_df %>%
+  rename(
+    dtt_start_window = dtt_window_start,
+    dtt_end_window = dtt_window_end
+         )
+```
+
+```{r}
+# Generate day labels to count days recorded
+day_labels_all_apps <- final_EARS_df %>%
+  mutate(start_date = as.Date(dtt_start_window)) %>%  # create start date variable
+  distinct(participant_id, session_id, start_date) %>%  # removes duplicate rows that have the same values in all three columns
+  arrange(participant_id, session_id, start_date) %>%
+  group_by(participant_id, session_id) %>%
+  mutate(day_num = row_number()) %>% # creates a running index (1, 2, 3, …) within each group
+  ungroup()  
+
+#required to have data for at least 3 days, first 21 days - followed Dmitri's and Lauren's paper and 2 or more school days
+eligible_participants_3_day <- final_EARS_df %>%
+  mutate(start_date = as.Date(dtt_start_window)) %>%  # create start date variable
+  left_join(day_labels_all_apps, by = c("participant_id", "start_date", "session_id"))%>%
+  filter(day_num<22)%>%
+  ungroup()%>%
+  group_by(participant_id, session_id)%>%
+  summarize(max=max(day_num))%>%
+  filter(max>2)%>%
+  distinct(participant_id, session_id) %>% 
+  ungroup()
+```
+
+```{r}
+###################### Define holiday exclusions only up to the latest observed date in the dataset
+# Find the latest date within the dataset 
+as.Date(max(final_EARS_df$dtt_end_window, na.rm = TRUE))   # latest date is "2025-08-23" - will take into account this date in next code chunk
+
+# Combine all holiday breaks into a single exclusion vector
+exclude_dates <- c(
+  # 2022
+  seq(as.Date("2022-09-05"), as.Date("2022-09-05"), by = "day"),  # Labor Day
+  seq(as.Date("2022-10-10"), as.Date("2022-10-10"), by = "day"),  # Columbus Day
+  seq(as.Date("2022-11-11"), as.Date("2022-11-11"), by = "day"),  # Veterans Day
+  seq(as.Date("2022-11-21"), as.Date("2022-11-25"), by = "day"),  # Thanksgiving Week
+  seq(as.Date("2022-12-19"), as.Date("2022-12-31"), by = "day"),  # Christmas Week
+  
+  # 2023
+  seq(as.Date("2023-01-01"), as.Date("2023-01-13"), by = "day"),  # New Year’s Week
+  seq(as.Date("2023-01-16"), as.Date("2023-01-16"), by = "day"),  # MLK Day
+  seq(as.Date("2023-02-20"), as.Date("2023-02-20"), by = "day"),  # Washington’s Birthday
+  seq(as.Date("2023-05-29"), as.Date("2023-05-29"), by = "day"),  # Memorial Day
+  seq(as.Date("2023-06-19"), as.Date("2023-06-19"), by = "day"),  # Juneteenth
+  seq(as.Date("2023-07-04"), as.Date("2023-07-04"), by = "day"),  # Independence Day
+  seq(as.Date("2023-09-04"), as.Date("2023-09-04"), by = "day"),  # Labor Day
+  seq(as.Date("2023-10-09"), as.Date("2023-10-09"), by = "day"),  # Columbus Day
+  seq(as.Date("2023-11-10"), as.Date("2023-11-10"), by = "day"),  # Veterans Day
+  seq(as.Date("2023-11-20"), as.Date("2023-11-24"), by = "day"),  # Thanksgiving Week
+  seq(as.Date("2023-12-18"), as.Date("2023-12-31"), by = "day"),  # Christmas Week
+  
+  # 2024
+  seq(as.Date("2024-01-01"), as.Date("2024-01-12"), by = "day"),  # New Year’s Week   
+  seq(as.Date("2024-01-15"), as.Date("2024-01-15"), by = "day"),  # MLK Day
+  seq(as.Date("2024-02-19"), as.Date("2024-02-19"), by = "day"),  # Washington’s Birthday
+  seq(as.Date("2024-05-27"), as.Date("2024-05-27"), by = "day"),  # Memorial Day
+  seq(as.Date("2024-06-19"), as.Date("2024-06-19"), by = "day"),  # Juneteenth
+  seq(as.Date("2024-07-04"), as.Date("2024-07-04"), by = "day"),  # Independence Day
+  seq(as.Date("2024-09-02"), as.Date("2024-09-02"), by = "day"),  # Labor Day
+  seq(as.Date("2024-10-14"), as.Date("2024-10-14"), by = "day"),  # Columbus Day
+  seq(as.Date("2024-11-11"), as.Date("2024-11-11"), by = "day"),  # Veterans Day
+  seq(as.Date("2024-11-25"), as.Date("2024-11-29"), by = "day"),  # Thanksgiving Week
+  seq(as.Date("2024-12-16"), as.Date("2024-12-31"), by = "day"),  # Christmas Week 
+  
+  # 2025
+  seq(as.Date("2025-01-01"), as.Date("2025-01-10"), by = "day"),  # New Year’s Week        
+  seq(as.Date("2025-01-20"), as.Date("2025-01-20"), by = "day"),  # MLK Day
+  seq(as.Date("2025-02-17"), as.Date("2025-02-17"), by = "day"),  # Washington’s Birthday
+  seq(as.Date("2025-05-26"), as.Date("2025-05-26"), by = "day"),  # Memorial Day
+  seq(as.Date("2025-06-19"), as.Date("2025-06-19"), by = "day"),  # Juneteenth
+  seq(as.Date("2025-07-04"), as.Date("2025-07-04"), by = "day"))  # Independence Day
+
+```
+
+```{r}
+# Generate time dataframe which includes all the app usage excluding systems and etc for the whole year
+usage_time_df <- final_EARS_df %>%
+    mutate(start_date = as.Date(dtt_start_window)) %>% # create start date variable based on recording
+    left_join(day_labels_all_apps, by = c("participant_id", "start_date", "session_id"))%>%
+    right_join(eligible_participants_3_day, by = c("participant_id", "session_id"))%>%
+    filter(day_num < 22) %>% 
+    # add times to see how long things took
+    mutate(min_foreground = (sec_foreground/60), 
+           hr_foreground = (sec_foreground/3600))
+```
+
+## Calculating Proportion Time for observations that span multiple days
+Night time window; assumption that night time is from 7pm to 6am
+Currently observations that span multiple days have already been duplicated above
+Create a Night 1 (7pm to midnight) and Night 2 (midnight to 6am) for each observation
+```{r calc prop time}
+final_night_expanded_df <- usage_time_df %>%
+  # calculate proportion times
+  mutate(
+    # Night window pt.1 7pm to midnight
+    night1_window_start = as_datetime(as.Date(days)) + hms::as_hms("19:00:00"),
+    night1_window_end = as_datetime(as.Date(days)) + hms::as_hms("23:59:59"),
+    overlap_night1_start = pmax(day_start, night1_window_start),
+    overlap_night1_end   = pmin(day_end, night1_window_end), # choose whichever starts first
+    overlap_night1_secs  = pmax(0, as.numeric(overlap_night1_end - overlap_night1_start, units = "secs")), # overlap of night time (10pm-midnight)
+    
+    # Night window pt.2 midnight to 6am
+    night2_window_start = as_datetime(as.Date(days)) + hms::as_hms("00:00:00"),
+    night2_window_end = as_datetime(as.Date(days)) + hms::as_hms("06:00:00"),
+    overlap_night2_start = pmax(day_start, night2_window_start),
+    overlap_night2_end   = pmin(day_end, night2_window_end), # choose whichever starts first
+    overlap_night2_secs  = pmax(0, as.numeric(overlap_night2_end - overlap_night2_start, units = "secs")), # overlap of night time (midnight to 6am)
+    
+    day_secs = pmax(0, as.numeric(day_end - day_start, units = "secs")), # overlap of 24H since we have observations that span multiple days
+    collection_time_sec = as.numeric(dtt_end_window - dtt_start_window, units = "secs"),
+    collection_time_hr = as.numeric(dtt_end_window - dtt_start_window, units = "hours"),
+    
+    # proportion for 24-day time
+    prop_in_day_window = day_secs /  collection_time_sec,
+    
+    # proportions for night 1 and night 2
+    prop_in_night1_window = overlap_night1_secs / collection_time_sec,
+    prop_in_night2_window = overlap_night2_secs / collection_time_sec,
+    
+    night1_sec_foreground = sec_foreground*prop_in_night1_window,
+    night2_sec_foreground = sec_foreground*prop_in_night2_window,
+
+    night_date = days, # night_date = based on what night the time is attributed => Monday night = Monday 10pm-midnight 
+    night_date2 = days - 1 # time from midnight to 7am contributes to the night before => Monday night = Tuesday midnight to 7am
+  )
+
+# Get night 1 observations (7pm-12am)
+night1_df <- final_night_expanded_df %>%
+  dplyr::select(-night2_window_start, -night2_window_end, -overlap_night2_start, -overlap_night2_end, -overlap_night2_secs, -prop_in_night2_window,
+         -night2_sec_foreground, -night_date2) %>% 
+  rename(night_sec_foreground = night1_sec_foreground) %>%
+  mutate(night = "7pm to midnight")
+
+# Get night 2 observations (midnight-6am)
+night2_df <- final_night_expanded_df %>%
+  dplyr::select(-night1_window_start, -night1_window_end, -overlap_night1_start, -overlap_night1_end, -overlap_night1_secs, -prop_in_night1_window,
+         -night1_sec_foreground, -night_date) %>%
+  rename(night_sec_foreground = night2_sec_foreground,
+         night_date = night_date2) %>%
+  mutate(night = "midnight to 6am")
+
+# Stack night 1 and night 2 observations into one data set
+stacked_night_df <- bind_rows(night1_df, night2_df) %>%
+  mutate(night_of_week = weekdays(night_date)) %>%
+  arrange(participant_id, session_id, dtt_start_window)%>%
+  mutate(across(where(is.labelled), ~ as_factor(.)),
+           school_night = case_when(
+             # In date range from Sept 2022 to August 2024 (avoid 2020-2022 for COVID-19)
+             (days >= as.Date("2022-09-01") & days <= as.Date("2025-08-23")) &
+               
+               # Night dates; Sunday to Thursday
+               (night_of_week %in% c("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday")) &
+               
+               # Month inclusions
+               (
+                 # include all of February and October
+                 (month(days) %in% c(10, 2)) |
+                   # 2022
+                   (year(days) == 2022 & month(days) == 9 & day(days) >= 18) |  # last two weeks of September
+                   (year(days) == 2022 & month(days) == 11 & day(days) <= 19) |  # first 4 days + two weeks of November (Thanksgiving 11/24)
+                   (year(days) == 2022 & month(days) == 12 & day(days) <= 17) | # first two days + two week of December
+                   
+                   # 2023
+                   (year(days) == 2023 & month(days) == 1 & day(days) >= 22) | # last two days + 1 week of January
+                   (year(days) == 2023 & month(days) == 5 & day(days) <= 13) | # first two weeks of May
+                   (year(days) == 2023 & month(days) == 9 & day(days) >= 17) | # last two weeks of September
+                   (year(days) == 2023 & month(days) == 11 & day(days) <= 18) | # first three days + two weeks of November (Thanksgiving 11/23)
+                   (year(days) == 2023 & month(days) == 12 & day(days) <= 16) |# first one day + two week of December
+                   
+                    # 2024
+                    (year(days) == 2024 & month(days) == 1 & day(days) >= 15) | # last three weeks of January
+                    (year(days) == 2024 & month(days) == 5 & day(days) <= 17) | # first two weeks of May
+                    (year(days) == 2024 & month(days) == 9 & day(days) >= 16) | # last one day + two weeks of September
+                    (year(days) == 2024 & month(days) == 11 & day(days) <= 22) | # first one day and three weeks of November (Thanksgiving 11/28)
+                    (year(days) == 2024 & month(days) == 12 & day(days) <= 13) | # first two weeks of December
+                    
+                    # 2025
+                    (year(days) == 2025 & month(days) == 1 & day(days) >= 13) | # last three weeks of January
+                    (year(days) == 2025 & month(days) == 5 & day(days) <= 16)  # first two days + two weeks of May
+               ) &
+               # Not in excluded holiday dates
+               !(days %in% exclude_dates) ~ TRUE,
+             TRUE ~ FALSE)) %>%
+    filter(app != "com.google.android.deskclock") %>% # drop desk clock which can be turned on during the night but =/= active use
+    filter(hr_foreground < 16)  %>% # participant id sub-HNPRTMWZ has outliers with calendar app com.joshy21.vera.free.calendarplus exceeding normal hours after filtering for school nights
+  filter(is.na(app) == F) %>% # drop observations with NA category or app name
+  filter(is.na(category) == F)
+```
+
+## Create only school night dataframe
+```{r school df}
+# Includes all collection times = > several participants are exceeding the expected max of 8 hours
+school_nights_df <- stacked_night_df %>%
+  # only include observations during school nights
+  filter(school_night==T) %>% # only school nights
+  group_by(participant_id, session_id, night_date, night_of_week) %>%
+  mutate(total_night_sec = sum(night_sec_foreground, na.rm=T),
+         total_night_min = total_night_sec/60,
+         total_night_hr = total_night_min/60) %>%
+  ungroup() %>%
+  distinct(participant_id, session_id, total_night_sec, total_night_min, total_night_hr, night_date, night_of_week) %>%
+  arrange(desc(total_night_hr))
+
+# Exclude long collection times that begin and end before the 7pm-6am window
+school_nights_excluded_df <- stacked_night_df %>%
+  filter(school_night==T) %>% # only school nights
+  filter(
+    !((hms::as_hms(dtt_start_window) <= hms::as_hms("19:00:00")) &
+        (hms::as_hms(dtt_end_window) >= hms::as_hms("07:00:00")) & # to account for any activities started close to 6:00am
+        (as.Date(dtt_start_window) != as.Date(dtt_end_window)))
+  )  %>%
+  # create new variable called category_new
+  mutate(category_new = stringr::str_replace(category, "^game.*", "games")) %>% # put all game category into one game category
+  mutate(category_new = case_when(
+    app == "com.google.android.youtube" ~ "social", # put YouTube into social category
+    TRUE ~ category_new
+  ))
+
+#write.csv(school_nights_excluded_df, "/Users/jhwon/Downloads/UCSF/ABCD 7.0/school_nights_excluded_df.csv", row.names = FALSE)
+
+# Some participants are exceeding the 8 hours expected maximum
+total_use_df <- school_nights_excluded_df %>%
+  group_by(participant_id, session_id, night_date, night_of_week) %>%
+  mutate(total_night_sec = sum(night_sec_foreground, na.rm=T),
+         total_nighttime_phone_min_per_night = total_night_sec/60,
+         total_nighttime_phone_hr_per_night = total_nighttime_phone_min_per_night/60) %>%
+  ungroup() %>%
+  distinct(participant_id, session_id, total_night_sec, total_nighttime_phone_min_per_night, total_nighttime_phone_hr_per_night, night_date, night_of_week) %>%
+  arrange(desc(total_nighttime_phone_hr_per_night))
+
+```
+
+```{r}
+# Check the apps that have the most total hours
+summarize_app <- school_nights_excluded_df %>% 
+  group_by(app, category_new) %>%
+  mutate(app_sum_sec = sum(night_sec_foreground, na.rm = T),
+         n = length(unique(participant_id))) %>%
+  ungroup() %>%
+  distinct(app, category_new, app_sum_sec, n) %>%
+  mutate(app_sum_hr = app_sum_sec/(60*60)) %>%
+  arrange(desc(app_sum_hr)) %>%
+  filter(category_new=="social")
+```
+
+```{r}
+# Winsorize to 11 hours
+winsorized_total_use_df <- school_nights_excluded_df %>%
+  group_by(participant_id, session_id, night, night_date, night_of_week) %>%
+  mutate(total_night_sec = sum(night_sec_foreground, na.rm=T),
+         total_night_min = total_night_sec/60,
+         total_night_hr = total_night_min/60) %>%
+  ungroup() %>%
+  distinct(participant_id, session_id, total_night_sec, total_night_min, total_night_hr, night, night_date, night_of_week) %>%
+  arrange(desc(total_night_hr)) %>%
+  mutate(
+    win_night_sec = case_when(
+      total_night_sec > 18000  & night == "7pm to midnight" ~ 18000,
+      total_night_sec > 21600 & night == "midnight to 6am"   ~ 21600,
+      TRUE ~ total_night_sec),
+    win_night_min = win_night_sec/60,
+    win_night_hr = win_night_min/60
+  ) %>%
+  group_by(participant_id, session_id,  night_date, night_of_week) %>%
+  mutate(
+    total_night_sec = sum(total_night_sec),
+    win_night_sec = sum(win_night_sec)
+  ) %>%
+  ungroup() %>%
+  distinct(participant_id, session_id,  night_date, night_of_week, total_night_sec, win_night_sec)
+
+
+# Calculate average school night use for participant per session_id
+use_by_participant_df <- winsorized_total_use_df %>%
+  group_by(participant_id, session_id) %>%
+  mutate(
+    avg_night_sec = mean(total_night_sec, na.rm=T),
+    avg_night_sec_win = mean(win_night_sec, na.rm=T),
+         num_days = length(unique(night_date))) %>%
+  distinct(participant_id, session_id, num_days, avg_night_sec, avg_night_sec_win) %>%
+  arrange(desc(avg_night_sec_win)) %>%
+  mutate(avg_night_min_win = avg_night_sec_win/60,
+         avg_night_hr_win = avg_night_min_win/60)
+
+# Get last session for each participant
+no_duplicates_df <- use_by_participant_df  %>% 
+  filter(num_days >= 2) %>%
+  group_by(participant_id) %>%
+  slice_max(order_by = session_id, n = 1)
+
+#write.csv(no_duplicates_df, "~/Nagata Lab/night time ears brief report 6.1/no_duplicates_df.csv", row.names = FALSE)
+
+# participant_id and session_id of participant of final sample
+final_participants <- no_duplicates_df %>%
+  distinct(participant_id, session_id)
+```
+
+```{r}
+# Non-social media hours per night
+nonsocial_df <- school_nights_excluded_df %>%
+  filter(category_new != "social") %>%
+  semi_join(no_duplicates_df,
+            by = c("participant_id", "session_id")) %>%
+  group_by(participant_id, session_id, night_date) %>%
+  summarize(
+    nonsocial_sec = sum(night_sec_foreground, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  group_by(participant_id, session_id) %>%
+  summarize(
+    avg_nonsocialmedia_hr_per_night =
+      mean(nonsocial_sec, na.rm = TRUE) / 3600,
+    .groups = "drop"
+  )
+```
+
+```{r}
+# Social media hours per night
+socialmedia_total_use_df <- school_nights_excluded_df %>%
+  filter(category_new=="social") %>%
+  right_join(no_duplicates_df, by=c("participant_id", "session_id")) %>% # choose participants and session_id of our final sample
+  group_by(participant_id, session_id, night, night_date, night_of_week) %>%
+  mutate(total_night_sec = sum(night_sec_foreground, na.rm=T),
+         total_night_min = total_night_sec/60,
+         total_night_hr = total_night_min/60) %>%
+  ungroup() %>%
+  distinct(participant_id, session_id, total_night_sec, total_night_min, total_night_hr, night, night_date, night_of_week) %>%
+  arrange(desc(total_night_hr)) %>%
+  group_by(participant_id, session_id, night_date, night_of_week) %>%
+  mutate(
+    total_night_sec = sum(total_night_sec),
+  ) %>%
+  ungroup() %>%
+  distinct(participant_id, session_id,  night_date, night_of_week, total_night_sec) %>%
+  group_by(participant_id, session_id) %>%
+  mutate(
+    avg_socialmedia_sec_per_night = mean(total_night_sec),
+    avg_socialmedia_min_per_night = avg_socialmedia_sec_per_night/60,
+    avg_socialmedia_hr_per_night = avg_socialmedia_min_per_night/60,
+  ) %>%
+  distinct(participant_id, session_id, avg_socialmedia_hr_per_night)
+```
+
+```{r}
+nighttime_summary_df <- socialmedia_total_use_df %>%
+  left_join(
+    use_by_participant_df %>%
+      transmute(
+        participant_id,
+        session_id,
+        avg_generalphoneuse_hr_per_night = avg_night_hr_win
+      ),
+    by = c("participant_id", "session_id")
+  ) %>%
+  left_join(
+    nonsocial_df,
+    by = c("participant_id", "session_id")
+  )
+```
+
+```{r}
+nighttime_summary_df %>% readr::write_csv("/Users/jhwon/Downloads/UCSF/ABCD 7.0/Novel Technologies/EARS/Social media EARS and sleep/alternative school nighttime use.csv", na="")
+```
+
+```{r}
+# Check time doesn't exceed 11 hours
+summary(nighttime_summary_df$avg_socialmedia_hr_per_night)
+summary(nighttime_summary_df$avg_generalphoneuse_hr_per_night)
+summary(nighttime_summary_df$avg_nonsocialmedia_hr_per_night)
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
